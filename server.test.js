@@ -403,3 +403,20 @@ test("public list: everyone who used the plugin, unless they leave it", async (t
   await pia3.close();
   await Promise.all([nina.close(), omar.close()]);
 });
+
+test("whois: the auth of a player of your room, if they use the plugin and share the room", async (t) => {
+  const server = await startServer();
+  t.after(() => server.stop());
+  const room = (me) => ({ screen: "game", room: { name: "Sala", id: "rm7", players: 3, maxPlayers: 6, me } });
+  const quin = await player(server, "Quin", { status: room(1) });
+  const rita = await player(server, "Rita", { status: room(2) });
+  const sol = await player(server, "Sol", { status: { screen: "game", room: null } }); // does not share the room
+
+  quin.send({ t: "whois", room: "rm7", id: 2 });
+  assert.deepEqual(await quin.next((m) => m.t === "whois"), { t: "whois", room: "rm7", id: 2, auth: rita.auth, name: "Rita" });
+  quin.send({ t: "whois", room: "rm7", id: 3 });
+  assert.equal((await quin.next((m) => m.t === "whois")).auth, null);
+  quin.send({ t: "whois", room: "other", id: 2 });
+  assert.equal((await quin.next((m) => m.t === "whois")).auth, null);
+  await Promise.all([quin.close(), rita.close(), sol.close()]);
+});

@@ -28,7 +28,11 @@ mandó una solicitud ve tu nick y tu avatar.
 conectado puede ver, con nick, avatar, si está conectado y su última conexión. Se puede salir con
 la opción `listaPublica` del plugin (queda guardado en el servidor). La sala aparece ahí solo si el
 plugin lo pide (opción `salaEnListaPublica`, que además necesita `compartirSala`); las versiones
-anteriores del plugin nunca la muestran. El código no guarda IPs ni historial de salas (Cloudflare, como cualquier hosting, puede llevar sus propios registros de acceso).
+anteriores del plugin nunca la muestran.
+
+**Desde la sala**: si compartís tu sala, el plugin manda también tu número de jugador en ella, así
+otro jugador de esa sala que use el plugin puede mandarte una solicitud con clic derecho sobre tu
+nombre (el servidor le dice qué auth tiene ese jugador; el host de la sala ya lo ve igual). El código no guarda IPs ni historial de salas (Cloudflare, como cualquier hosting, puede llevar sus propios registros de acceso).
 
 ## Dos versiones, el mismo protocolo
 

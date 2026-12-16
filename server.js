@@ -34,6 +34,11 @@
 //   server → { t: "directory", q, total, players: [{ auth, name, avatar, online, lastSeen, room }] }:
 //            online players first, then by last seen; at most 200 (total says how many matched).
 //
+// Who is a player of your room (to send them a request from the room's player list):
+//   status.room.me: your player id in the room.
+//   client → { t: "whois", room, id }  →  server → { t: "whois", room, id, auth, name }: the player
+//            connected now whose shared room is `room` with player id `id` (auth null if none).
+//
 // HTTP: GET /avatar/<auth> serves a player's avatar (add ?v=<avatar> to cache it), PUT uploads it
 // (with a ticket), GET / says ok. The same protocol runs on Cloudflare (worker/).
 
@@ -202,6 +207,16 @@ function directoryOf(auth, query) {
   return { t: "directory", q, total: found.length, players };
 }
 
+// The player connected now whose shared room is `roomId` with player id `id`, or null.
+function whoIs(roomId, id) {
+  if (typeof roomId !== "string" || !roomId || !Number.isInteger(id)) return null;
+  for (const [auth, client] of online) {
+    const room = client.status?.room;
+    if (room?.id === roomId && room.me === id) return auth;
+  }
+  return null;
+}
+
 // ── Validation ───────────────────────────────────────────────────────────────
 const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : null);
 const cleanName = (name) => str(name, 25)?.trim() || "?";
@@ -219,6 +234,7 @@ function cleanStatus(status) {
         players: num(r.players),
         maxPlayers: num(r.maxPlayers),
         host: !!r.host,
+        me: Number.isInteger(r.me) && r.me >= 0 && r.me < 1e6 ? r.me : null, // the player's id in the room
       }
     : null;
   return { screen: str(status.screen, 20), room };
@@ -492,6 +508,11 @@ wss.on("connection", (ws) => {
         if (now - directoryAt < DIRECTORY_EVERY) break;
         directoryAt = now;
         send(ws, directoryOf(client.auth, msg.q));
+        break;
+      }
+      case "whois": {
+        const found = whoIs(msg.room, msg.id);
+        send(ws, { t: "whois", room: str(msg.room, 40), id: Number.isInteger(msg.id) ? msg.id : null, auth: found, name: found ? nameOf(found) : null });
         break;
       }
       case "ping":

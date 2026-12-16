@@ -56,6 +56,7 @@ function cleanStatus(status) {
         players: num(r.players),
         maxPlayers: num(r.maxPlayers),
         host: !!r.host,
+        me: Number.isInteger(r.me) && r.me >= 0 && r.me < 1e6 ? r.me : null, // the player's id in the room
       }
     : null;
   return { screen: str(status.screen, 20), room };
@@ -205,6 +206,16 @@ export class FriendsHub extends DurableObject {
       };
     });
     return { t: "directory", q, total: found.length, players };
+  }
+
+  // The player connected now whose shared room is `roomId` with player id `id`, or null (as in server.js).
+  whoIs(roomId, id) {
+    if (typeof roomId !== "string" || !roomId || !Number.isInteger(id)) return null;
+    for (const [auth, ws] of this.online) {
+      const room = ws.deserializeAttachment()?.status?.room;
+      if (room?.id === roomId && room.me === id) return auth;
+    }
+    return null;
   }
 
   send(ws, msg) {
@@ -481,6 +492,14 @@ export class FriendsHub extends DurableObject {
         if (now - (att.directoryAt ?? 0) < DIRECTORY_EVERY) break;
         ws.serializeAttachment({ ...att, directoryAt: now });
         this.send(ws, this.directoryOf(auth, msg.q));
+        break;
+      }
+      case "whois": {
+        const found = this.whoIs(msg.room, msg.id);
+        this.send(ws, {
+          t: "whois", room: str(msg.room, 40), id: Number.isInteger(msg.id) ? msg.id : null,
+          auth: found, name: found ? this.users.get(found)?.name ?? "?" : null,
+        });
         break;
       }
       case "ping":
