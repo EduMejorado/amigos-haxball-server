@@ -20,6 +20,8 @@ const PONG = '{"t":"pong"}';
 const REAP_EVERY = 60000; // how often connections that went silent are closed
 const SILENT_FOR = 100000; // the plugin pings every 30 s: this long without anything means it is gone
 const HELLO_WITHIN = 15000;
+const DIRECTORY_MAX = 200; // players per answer of the public list
+const DIRECTORY_EVERY = 2000; // ms between two requests of the list from one connection
 
 export default {
   async fetch(request, env) {
@@ -102,6 +104,10 @@ export class FriendsHub extends DurableObject {
     if (!this.sql.exec("PRAGMA table_info(users)").toArray().some((c) => c.name === "removed_by")) {
       this.sql.exec("ALTER TABLE users ADD COLUMN removed_by TEXT");
     }
+    // Added later: the player left the public list.
+    if (!this.sql.exec("PRAGMA table_info(users)").toArray().some((c) => c.name === "hidden")) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN hidden INTEGER");
+    }
     // Pings are answered without waking the object up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     // auth → { name, friends: Set, declined: Set, avatar: { hash, type } | null, lastSeen }
@@ -114,6 +120,7 @@ export class FriendsHub extends DurableObject {
         removedBy: new Set(JSON.parse(u.removed_by || "[]")),
         avatar: u.avatar_hash ? { hash: u.avatar_hash, type: u.avatar_type } : null,
         lastSeen: u.last_seen ?? null,
+        hidden: !!u.hidden,
       });
     }
     // auth → socket of the players connected now (rebuilt after the object wakes up).
@@ -127,7 +134,7 @@ export class FriendsHub extends DurableObject {
 
   // ── Storage ──
   user(auth) {
-    if (!this.users.has(auth)) this.users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), avatar: null, lastSeen: null });
+    if (!this.users.has(auth)) this.users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), avatar: null, lastSeen: null, hidden: false });
     return this.users.get(auth);
   }
 
@@ -135,11 +142,12 @@ export class FriendsHub extends DurableObject {
     const u = this.users.get(auth);
     if (!u) return;
     this.sql.exec(
-      `INSERT INTO users (auth, name, friends, declined, removed_by, avatar_hash, avatar_type, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO users (auth, name, friends, declined, removed_by, avatar_hash, avatar_type, last_seen, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(auth) DO UPDATE SET name = excluded.name, friends = excluded.friends, declined = excluded.declined,
-         removed_by = excluded.removed_by, avatar_hash = excluded.avatar_hash, avatar_type = excluded.avatar_type, last_seen = excluded.last_seen`,
+         removed_by = excluded.removed_by, avatar_hash = excluded.avatar_hash, avatar_type = excluded.avatar_type, last_seen = excluded.last_seen,
+         hidden = excluded.hidden`,
       auth, u.name, JSON.stringify([...u.friends]), JSON.stringify([...u.declined]), JSON.stringify([...u.removedBy]),
-      u.avatar?.hash ?? null, u.avatar?.type ?? null, u.lastSeen ?? null
+      u.avatar?.hash ?? null, u.avatar?.type ?? null, u.lastSeen ?? null, u.hidden ? 1 : 0
     );
   }
 
@@ -177,6 +185,26 @@ export class FriendsHub extends DurableObject {
       }
     }
     return { t: "relations", friends, incoming, outgoing };
+  }
+
+  // The public list (as in server.js): online first, then by last seen.
+  directoryOf(auth, query) {
+    const q = str(query, 25)?.trim().toLowerCase() || "";
+    const found = [];
+    for (const [other, u] of this.users) {
+      if (other === auth || u.hidden || !u.lastSeen) continue;
+      if (q && !u.name.toLowerCase().includes(q)) continue;
+      found.push([other, u]);
+    }
+    found.sort(([a, ua], [b, ub]) => this.online.has(b) - this.online.has(a) || (ub.lastSeen ?? 0) - (ua.lastSeen ?? 0));
+    const players = found.slice(0, DIRECTORY_MAX).map(([other, u]) => {
+      const att = this.online.get(other)?.deserializeAttachment();
+      return {
+        auth: other, name: u.name, avatar: u.avatar?.hash ?? null, online: !!att, lastSeen: u.lastSeen,
+        room: att?.publicRoom ? att.status?.room ?? null : null,
+      };
+    });
+    return { t: "directory", q, total: found.length, players };
   }
 
   send(ws, msg) {
@@ -373,7 +401,8 @@ export class FriendsHub extends DurableObject {
       u.removedBy = new Set(gone);
       u.friends = listed;
       u.lastSeen = Date.now();
-      ws.serializeAttachment({ ...ws.deserializeAttachment(), auth, verifying: false, status: cleanStatus(msg.status) });
+      if (typeof msg.listed === "boolean") u.hidden = !msg.listed;
+      ws.serializeAttachment({ ...ws.deserializeAttachment(), auth, verifying: false, status: cleanStatus(msg.status), publicRoom: msg.publicRoom === true });
       this.online.set(auth, ws);
       this.save(auth);
       this.send(ws, { t: "welcome", auth, avatar: u.avatar?.hash ?? null });
@@ -437,6 +466,21 @@ export class FriendsHub extends DurableObject {
         const room = this.statusOf(auth)?.room;
         if (!to || !room?.id || typeof msg.to !== "string" || !this.isMutual(auth, msg.to)) break;
         this.send(to, { t: "invite", from: auth, name: u.name, room });
+        break;
+      }
+      case "listing": {
+        if (typeof msg.listed === "boolean" && u.hidden !== !msg.listed) {
+          u.hidden = !msg.listed;
+          this.save(auth);
+        }
+        if (typeof msg.room === "boolean") ws.serializeAttachment({ ...ws.deserializeAttachment(), publicRoom: msg.room });
+        break;
+      }
+      case "directory": {
+        const att = ws.deserializeAttachment();
+        if (now - (att.directoryAt ?? 0) < DIRECTORY_EVERY) break;
+        ws.serializeAttachment({ ...att, directoryAt: now });
+        this.send(ws, this.directoryOf(auth, msg.q));
         break;
       }
       case "ping":

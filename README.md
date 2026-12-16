@@ -22,7 +22,13 @@ tienen que usar el mismo.
 - **Última conexión**: cuándo te conectaste por última vez.
 
 Solo tus amigos (los que se aceptaron mutuamente) ven tu sala, tu estado y tu avatar. Quien te
-mandó una solicitud ve tu nick y tu avatar. El código no guarda IPs ni historial de salas (Cloudflare, como cualquier hosting, puede llevar sus propios registros de acceso).
+mandó una solicitud ve tu nick y tu avatar.
+
+**Lista pública**: todos los que usan el plugin aparecen en una lista que cualquier jugador
+conectado puede ver, con nick, avatar, si está conectado y su última conexión. Se puede salir con
+la opción `listaPublica` del plugin (queda guardado en el servidor). La sala aparece ahí solo si el
+plugin lo pide (opción `salaEnListaPublica`, que además necesita `compartirSala`); las versiones
+anteriores del plugin nunca la muestran. El código no guarda IPs ni historial de salas (Cloudflare, como cualquier hosting, puede llevar sus propios registros de acceso).
 
 ## Dos versiones, el mismo protocolo
 
