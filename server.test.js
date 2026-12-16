@@ -319,6 +319,64 @@ test("presence server", async (t) => {
     await Promise.all([kai.close(), lia.close(), stranger.close()]);
   });
 
+  await t.test("private messages: to a friend online, kept for one offline, never to a stranger", async () => {
+    const ned = await player(server, "Ned");
+    const ora = await player(server, "Ora", { friends: [ned.auth] });
+    const max = await player(server, "Max", { friends: [ned.auth] });
+    ned.send({ t: "friends", friends: [ora.auth] });
+    await ora.next((m) => m.t === "presence" && m.auth === ned.auth && m.online);
+    ned.send({ t: "dm", to: ora.auth, text: "  hola  ", id: "a1" });
+    const got = await ora.next((m) => m.t === "dm");
+    assert.deepEqual([got.from, got.name, got.text], [ned.auth, "Ned", "hola"]);
+    const sent = await ned.next((m) => m.t === "dmSent");
+    assert.deepEqual([sent.id, sent.to, sent.queued], ["a1", ora.auth, false]);
+    // Too long: cut. Empty: ignored.
+    ned.send({ t: "dm", to: ora.auth, text: "x".repeat(500), id: "a2" });
+    assert.equal((await ora.next((m) => m.t === "dm")).text.length, 300);
+    ned.send({ t: "dm", to: ora.auth, text: "   ", id: "a3" });
+    // Not to someone who is not a friend (Max only sent a request).
+    ned.send({ t: "dm", to: max.auth, text: "hola", id: "b1" });
+    assert.equal((await ned.next((m) => m.t === "dmFailed")).id, "b1");
+    max.send({ t: "dm", to: ned.auth, text: "hola", id: "c1" });
+    assert.equal((await max.next((m) => m.t === "dmFailed")).id, "c1");
+    await sleep(300);
+    assert.equal(ned.inbox.some((m) => m.t === "dm"), false);
+    // Offline: kept, in order, and given when Ora connects (only once).
+    await ora.close();
+    ned.send({ t: "dm", to: ora.auth, text: "uno", id: "d1" });
+    ned.send({ t: "dm", to: ora.auth, text: "dos", id: "d2" });
+    assert.equal((await ned.next((m) => m.t === "dmSent" && m.id === "d2")).queued, true);
+    const ora2 = await player(server, "Ora", { friends: [ned.auth], key: ora.key });
+    assert.equal((await ora2.next((m) => m.t === "dm")).text, "uno");
+    assert.equal((await ora2.next((m) => m.t === "dm")).text, "dos");
+    await ora2.close();
+    const ora3 = await player(server, "Ora", { friends: [ned.auth], key: ora.key });
+    await sleep(400);
+    assert.equal(ora3.inbox.some((m) => m.t === "dm"), false);
+    await Promise.all([ned.close(), ora3.close(), max.close()]);
+  });
+
+  await t.test("room mates: players of the plugin in the same room find each other, if they allow it", async () => {
+    const room = (id) => ({ screen: "game", room: { name: "Sala", id, players: 4, maxPlayers: 8 }, visible: true });
+    const pia = await player(server, "Pia", { status: room("sala1") });
+    const quin = await player(server, "Quin", { status: room("sala1") });
+    const ray = await player(server, "Ray", { status: room("sala2") });
+    const hidden = await player(server, "Sol", { status: { ...room("sala1"), visible: false } });
+    pia.send({ t: "roomMates" });
+    const list = await pia.next((m) => m.t === "roomMates");
+    assert.deepEqual(list.players.map((p) => p.name), ["Quin"]);
+    assert.equal(list.players[0].auth, quin.auth);
+    // Not visible yourself: you do not see the others either.
+    hidden.send({ t: "roomMates" });
+    assert.deepEqual((await hidden.next((m) => m.t === "roomMates")).players, []);
+    // Out of the room (or not sharing it): nobody.
+    quin.send({ t: "status", status: { screen: "roomList", room: null, visible: true } });
+    await sleep(200);
+    pia.send({ t: "roomMates" });
+    assert.deepEqual((await pia.next((m) => m.t === "roomMates")).players, []);
+    await Promise.all([pia.close(), quin.close(), ray.close(), hidden.close()]);
+  });
+
   await t.test("bad data is cleaned: own auth, invalid auths, long names, bad room ids", async () => {
     const ivy = await player(server, "x".repeat(60));
     const jack = await player(server, "Jack");

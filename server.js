@@ -22,6 +22,13 @@
 //   server → { t: "presence", auth, online, name, avatar, status } (for every friend, on every change)
 //   client → { t: "invite", to }: invites a friend who is online to the room you are in (shared, with an id)
 //   server → { t: "invite", from, name, room }: to that friend
+//   client → { t: "dm", to, text, id }: a private message to a friend (up to 300 characters). If they are
+//            offline it waits for them (up to 50 per player).
+//   server → { t: "dm", from, name, text, at }: to the friend (now, or when they connect)
+//   server → { t: "dmSent", id, to, at, queued } | { t: "dmFailed", id, to }: to the sender
+//   client → { t: "roomMates" }: who else in your room uses the plugin (both must share the room and
+//            have status.visible on)
+//   server → { t: "roomMates", players: [{ auth, name, avatar }] }
 //   server → { t: "unfriended", auth }: that friend removed you, so drop them from your list too
 //            (removing a friend ends the friendship on both sides; it does not leave a request).
 //
@@ -41,7 +48,9 @@ const DATA_FILE = join(DATA_DIR, "data.json");
 const AVATAR_DIR = join(DATA_DIR, "avatars");
 const MAX_FRIENDS = 300;
 const MAX_TEXT = 32 * 1024;
-const MAX_AVATAR = 10 * 1024 * 1024; // the same as the client allows for the avatar
+const MAX_AVATAR = 10 * 1024 * 1024;
+const MAX_DM = 300;
+const MAX_INBOX = 50; // the same as the client allows for the avatar
 const AUTH = /^[A-Za-z0-9_-]{43}$/;
 const { subtle } = webcrypto;
 
@@ -51,6 +60,7 @@ mkdirSync(AVATAR_DIR, { recursive: true });
 // auth → { name, friends: Set<auth>, declined: Set<auth>, avatar: { hash, type } | null, lastSeen }
 // declined: who this player declined; their request stays hidden until they add this player again.
 // removedBy: friends who removed this player while its list still had them; its next hello drops them.
+// inbox: private messages that arrived while this player was offline: [{ from, name, text, at }].
 const users = loadUsers();
 
 function loadUsers() {
@@ -61,6 +71,7 @@ function loadUsers() {
       friends: new Set((u.friends ?? []).filter((a) => AUTH.test(a))),
       declined: new Set((u.declined ?? []).filter((a) => AUTH.test(a))),
       removedBy: new Set((u.removedBy ?? []).filter((a) => AUTH.test(a))),
+      inbox: Array.isArray(u.inbox) ? u.inbox.filter((m) => AUTH.test(m?.from) && typeof m.text === "string").slice(-MAX_INBOX) : [],
       avatar: u.avatar?.hash && u.avatar?.type ? { hash: String(u.avatar.hash), type: String(u.avatar.type) } : null,
       lastSeen: Number(u.lastSeen) || null,
     }]));
@@ -75,7 +86,7 @@ function save() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     const data = { users: Object.fromEntries([...users].map(([auth, u]) => [auth, {
-      name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], avatar: u.avatar, lastSeen: u.lastSeen,
+      name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], inbox: u.inbox, avatar: u.avatar, lastSeen: u.lastSeen,
     }])) };
     try {
       writeFileSync(DATA_FILE + ".tmp", JSON.stringify(data));
@@ -87,7 +98,7 @@ function save() {
 }
 
 const user = (auth) => {
-  if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), avatar: null, lastSeen: null });
+  if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), inbox: [], avatar: null, lastSeen: null });
   return users.get(auth);
 };
 
@@ -188,7 +199,8 @@ function cleanStatus(status) {
         host: !!r.host,
       }
     : null;
-  return { screen: str(status.screen, 20), room };
+  // visible: other players of the plugin in the same room can find this one, to add it.
+  return { screen: str(status.screen, 20), room, visible: !!(room && status.visible) };
 }
 
 function cleanFriends(list, self) {
@@ -384,6 +396,11 @@ wss.on("connection", (ws) => {
       save();
       send(ws, { t: "welcome", auth, avatar: u.avatar?.hash ?? null });
       for (const a of gone) send(ws, { t: "unfriended", auth: a });
+      // The messages that waited for this player (only from those who are still friends).
+      const waiting = u.inbox.filter((m) => isMutual(auth, m.from));
+      u.inbox = [];
+      if (waiting.length) save();
+      for (const m of waiting) send(ws, { t: "dm", ...m });
       // Who sees whom, from the list as it was stored: the friends that are online, and this
       // player for them.
       for (const other of u.friends) if (online.has(other) && isMutual(auth, other)) send(ws, presenceOf(other));
@@ -443,6 +460,42 @@ wss.on("connection", (ws) => {
         const room = client.status?.room;
         if (!to || !room?.id || !isMutual(client.auth, msg.to)) break;
         send(to.ws, { t: "invite", from: client.auth, name: u.name, room });
+        break;
+      }
+      case "dm": {
+        const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : null;
+        const to = typeof msg.to === "string" ? msg.to : "";
+        const text = str(msg.text, MAX_DM)?.trim();
+        if (!text) break;
+        if (!isMutual(client.auth, to)) {
+          send(ws, { t: "dmFailed", id, to });
+          break;
+        }
+        const dm = { from: client.auth, name: u.name, text, at: Date.now() };
+        const target = online.get(to);
+        if (target) {
+          send(target.ws, { t: "dm", ...dm });
+        } else {
+          const tu = user(to);
+          tu.inbox.push(dm);
+          if (tu.inbox.length > MAX_INBOX) tu.inbox.splice(0, tu.inbox.length - MAX_INBOX);
+          save();
+        }
+        send(ws, { t: "dmSent", id, to, at: dm.at, queued: !target });
+        break;
+      }
+      case "roomMates": {
+        const id = client.status?.room?.id;
+        const players = [];
+        if (id && client.status.visible) {
+          for (const c of online.values()) {
+            if (c !== client && c.status?.visible && c.status.room?.id === id) {
+              players.push({ auth: c.auth, name: nameOf(c.auth), avatar: avatarOf(c.auth) });
+              if (players.length >= 40) break;
+            }
+          }
+        }
+        send(ws, { t: "roomMates", players });
         break;
       }
       case "ping":

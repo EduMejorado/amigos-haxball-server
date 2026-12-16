@@ -20,8 +20,12 @@ tienen que usar el mismo.
 - **Avatar** (si `compartirAvatar` está activado): el de Ajustes → Misc, PNG, JPEG, GIF o WebP de
   hasta 10 MB.
 - **Última conexión**: cuándo te conectaste por última vez.
+- **Mensajes privados** entre amigos (hasta 300 caracteres): si tu amigo está conectado se le pasan
+  sin guardarse; si no, se guardan (hasta 50) solo hasta que se conecta, y ahí se borran.
 
-Solo tus amigos (los que se aceptaron mutuamente) ven tu sala, tu estado y tu avatar. Quien te
+Solo tus amigos (los que se aceptaron mutuamente) ven tu sala, tu estado y tu avatar. Con
+`aparecerEnSala` activado, los otros jugadores **de tu misma sala** que tienen el plugin ven tu nick,
+tu auth público y tu avatar, para poder agregarte; nadie de afuera de la sala lo ve. Quien te
 mandó una solicitud ve tu nick y tu avatar. El código no guarda IPs ni historial de salas (Cloudflare, como cualquier hosting, puede llevar sus propios registros de acceso).
 
 ## Dos versiones, el mismo protocolo
