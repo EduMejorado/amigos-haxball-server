@@ -1,0 +1,15 @@
+{
+  "name": "amigos-haxball-worker",
+  "private": true,
+  "version": "1.0.0",
+  "description": "The presence server of the Amigos plugin, on Cloudflare Workers.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8788",
+    "deploy": "wrangler deploy",
+    "login": "wrangler login"
+  },
+  "devDependencies": {
+    "wrangler": "^4.20.0"
+  }
+}

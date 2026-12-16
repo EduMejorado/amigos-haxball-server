@@ -1,0 +1,20 @@
+{
+  "name": "amigos-haxball-server",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Presence server of the Amigos plugin for node-haxball-client.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test server.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "license": "MIT",
+  "repository": "github:fedro47/amigos-haxball-server"
+}
