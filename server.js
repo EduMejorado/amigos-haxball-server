@@ -65,9 +65,8 @@ const MAX_TEXT = 32 * 1024;
 const MAX_AVATAR = 10 * 1024 * 1024; // the same as the client allows for the avatar
 const DIRECTORY_MAX = 200; // players per answer of the public list
 const DIRECTORY_EVERY = 2000; // ms between two requests of the list from one connection
-const MAX_AVATAR = 10 * 1024 * 1024;
 const MAX_DM = 300;
-const MAX_INBOX = 50; // the same as the client allows for the avatar
+const MAX_INBOX = 50; // private messages kept for a player who is offline
 const AUTH = /^[A-Za-z0-9_-]{43}$/;
 const { subtle } = webcrypto;
 
@@ -105,8 +104,7 @@ function save() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     const data = { users: Object.fromEntries([...users].map(([auth, u]) => [auth, {
-      name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], avatar: u.avatar, lastSeen: u.lastSeen, hidden: u.hidden,
-      name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], inbox: u.inbox, avatar: u.avatar, lastSeen: u.lastSeen,
+      name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], inbox: u.inbox, avatar: u.avatar, lastSeen: u.lastSeen, hidden: u.hidden,
     }])) };
     try {
       writeFileSync(DATA_FILE + ".tmp", JSON.stringify(data));
@@ -118,8 +116,7 @@ function save() {
 }
 
 const user = (auth) => {
-  if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), avatar: null, lastSeen: null, hidden: false });
-  if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), inbox: [], avatar: null, lastSeen: null });
+  if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), inbox: [], avatar: null, lastSeen: null, hidden: false });
   return users.get(auth);
 };
 
@@ -533,6 +530,8 @@ wss.on("connection", (ws) => {
       case "whois": {
         const found = whoIs(msg.room, msg.id);
         send(ws, { t: "whois", room: str(msg.room, 40), id: Number.isInteger(msg.id) ? msg.id : null, auth: found, name: found ? nameOf(found) : null });
+        break;
+      }
       case "dm": {
         const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : null;
         const to = typeof msg.to === "string" ? msg.to : "";

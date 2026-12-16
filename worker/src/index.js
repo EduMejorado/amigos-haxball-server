@@ -512,6 +512,8 @@ export class FriendsHub extends DurableObject {
           t: "whois", room: str(msg.room, 40), id: Number.isInteger(msg.id) ? msg.id : null,
           auth: found, name: found ? this.users.get(found)?.name ?? "?" : null,
         });
+        break;
+      }
       case "dm": {
         const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : null;
         const to = typeof msg.to === "string" ? msg.to : "";
