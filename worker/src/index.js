@@ -11,6 +11,8 @@ import { DurableObject } from "cloudflare:workers";
 
 const MAX_FRIENDS = 300;
 const MAX_TEXT = 32 * 1024;
+const MAX_DM = 300;
+const MAX_INBOX = 50; // private messages kept for a player who is offline
 const MAX_AVATAR = 10 * 1024 * 1024; // the same as the client allows for the avatar
 const CHUNK = 512 * 1024; // avatars are stored in rows of this size (a row holds at most 2 MB)
 const AUTH = /^[A-Za-z0-9_-]{43}$/;
@@ -59,7 +61,8 @@ function cleanStatus(status) {
         me: Number.isInteger(r.me) && r.me >= 0 && r.me < 1e6 ? r.me : null, // the player's id in the room
       }
     : null;
-  return { screen: str(status.screen, 20), room };
+  // visible: other players of the plugin in the same room can find this one, to add it.
+  return { screen: str(status.screen, 20), room, visible: !!(room && status.visible) };
 }
 
 function cleanFriends(list, self) {
@@ -109,6 +112,9 @@ export class FriendsHub extends DurableObject {
     if (!this.sql.exec("PRAGMA table_info(users)").toArray().some((c) => c.name === "hidden")) {
       this.sql.exec("ALTER TABLE users ADD COLUMN hidden INTEGER");
     }
+    // Private messages that wait for a player who is offline.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS dms (id INTEGER PRIMARY KEY AUTOINCREMENT, to_auth TEXT, from_auth TEXT, name TEXT, text TEXT, at INTEGER)`);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS dms_to ON dms (to_auth)");
     // Pings are answered without waking the object up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     // auth → { name, friends: Set, declined: Set, avatar: { hash, type } | null, lastSeen }
@@ -418,6 +424,12 @@ export class FriendsHub extends DurableObject {
       this.save(auth);
       this.send(ws, { t: "welcome", auth, avatar: u.avatar?.hash ?? null });
       for (const x of gone) this.send(ws, { t: "unfriended", auth: x });
+      // The messages that waited for this player (only from those who are still friends).
+      const waiting = this.sql.exec("SELECT from_auth, name, text, at FROM dms WHERE to_auth = ? ORDER BY id", auth).toArray();
+      if (waiting.length) this.sql.exec("DELETE FROM dms WHERE to_auth = ?", auth);
+      for (const m of waiting) {
+        if (this.isMutual(auth, m.from_auth)) this.send(ws, { t: "dm", from: m.from_auth, name: m.name, text: m.text, at: m.at });
+      }
       for (const other of u.friends) if (this.online.has(other) && this.isMutual(auth, other)) this.send(ws, this.presenceOf(other));
       this.broadcast(auth, { relations: true });
       this.friendsChanged(auth, before);
@@ -500,6 +512,41 @@ export class FriendsHub extends DurableObject {
           t: "whois", room: str(msg.room, 40), id: Number.isInteger(msg.id) ? msg.id : null,
           auth: found, name: found ? this.users.get(found)?.name ?? "?" : null,
         });
+      case "dm": {
+        const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : null;
+        const to = typeof msg.to === "string" ? msg.to : "";
+        const text = str(msg.text, MAX_DM)?.trim();
+        if (!text) break;
+        if (!this.isMutual(auth, to)) {
+          this.send(ws, { t: "dmFailed", id, to });
+          break;
+        }
+        const at = Date.now();
+        const target = this.online.get(to);
+        if (target) {
+          this.send(target, { t: "dm", from: auth, name: u.name, text, at });
+        } else {
+          this.sql.exec("INSERT INTO dms (to_auth, from_auth, name, text, at) VALUES (?, ?, ?, ?, ?)", to, auth, u.name, text, at);
+          this.sql.exec("DELETE FROM dms WHERE to_auth = ? AND id NOT IN (SELECT id FROM dms WHERE to_auth = ? ORDER BY id DESC LIMIT ?)", to, to, MAX_INBOX);
+        }
+        this.send(ws, { t: "dmSent", id, to, at, queued: !target });
+        break;
+      }
+      case "roomMates": {
+        const mine = this.statusOf(auth);
+        const id = mine?.room?.id;
+        const players = [];
+        if (id && mine.visible) {
+          for (const [other, sock] of this.online) {
+            const st = sock.deserializeAttachment()?.status;
+            if (other !== auth && st?.visible && st.room?.id === id) {
+              const ou = this.users.get(other);
+              players.push({ auth: other, name: ou?.name ?? "?", avatar: ou?.avatar?.hash ?? null });
+              if (players.length >= 40) break;
+            }
+          }
+        }
+        this.send(ws, { t: "roomMates", players });
         break;
       }
       case "ping":
