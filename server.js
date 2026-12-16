@@ -32,6 +32,20 @@
 //   server → { t: "unfriended", auth }: that friend removed you, so drop them from your list too
 //            (removing a friend ends the friendship on both sides; it does not leave a request).
 //
+// Public list (everyone who used the plugin, unless they left it):
+//   client → { t: "listing", listed, room }: `listed: false` leaves the list (kept between connections);
+//            `room: true` shows in it the room you are in (only what you share with friends; off by
+//            default, so older plugins never show it). hello can carry `listed` and `publicRoom` too.
+//   client → { t: "directory", q }: asks for the list, optionally only names containing `q`
+//            (at most one request every 2 s).
+//   server → { t: "directory", q, total, players: [{ auth, name, avatar, online, lastSeen, room }] }:
+//            online players first, then by last seen; at most 200 (total says how many matched).
+//
+// Who is a player of your room (to send them a request from the room's player list):
+//   status.room.me: your player id in the room.
+//   client → { t: "whois", room, id }  →  server → { t: "whois", room, id, auth, name }: the player
+//            connected now whose shared room is `room` with player id `id` (auth null if none).
+//
 // HTTP: GET /avatar/<auth> serves a player's avatar (add ?v=<avatar> to cache it), PUT uploads it
 // (with a ticket), GET / says ok. The same protocol runs on Cloudflare (worker/).
 
@@ -48,6 +62,9 @@ const DATA_FILE = join(DATA_DIR, "data.json");
 const AVATAR_DIR = join(DATA_DIR, "avatars");
 const MAX_FRIENDS = 300;
 const MAX_TEXT = 32 * 1024;
+const MAX_AVATAR = 10 * 1024 * 1024; // the same as the client allows for the avatar
+const DIRECTORY_MAX = 200; // players per answer of the public list
+const DIRECTORY_EVERY = 2000; // ms between two requests of the list from one connection
 const MAX_AVATAR = 10 * 1024 * 1024;
 const MAX_DM = 300;
 const MAX_INBOX = 50; // the same as the client allows for the avatar
@@ -57,9 +74,10 @@ const { subtle } = webcrypto;
 mkdirSync(AVATAR_DIR, { recursive: true });
 
 // ── Stored data ──────────────────────────────────────────────────────────────
-// auth → { name, friends: Set<auth>, declined: Set<auth>, avatar: { hash, type } | null, lastSeen }
+// auth → { name, friends: Set<auth>, declined: Set<auth>, avatar: { hash, type } | null, lastSeen, hidden }
 // declined: who this player declined; their request stays hidden until they add this player again.
 // removedBy: friends who removed this player while its list still had them; its next hello drops them.
+// hidden: the player left the public list.
 // inbox: private messages that arrived while this player was offline: [{ from, name, text, at }].
 const users = loadUsers();
 
@@ -74,6 +92,7 @@ function loadUsers() {
       inbox: Array.isArray(u.inbox) ? u.inbox.filter((m) => AUTH.test(m?.from) && typeof m.text === "string").slice(-MAX_INBOX) : [],
       avatar: u.avatar?.hash && u.avatar?.type ? { hash: String(u.avatar.hash), type: String(u.avatar.type) } : null,
       lastSeen: Number(u.lastSeen) || null,
+      hidden: !!u.hidden,
     }]));
   } catch {
     return new Map();
@@ -86,6 +105,7 @@ function save() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     const data = { users: Object.fromEntries([...users].map(([auth, u]) => [auth, {
+      name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], avatar: u.avatar, lastSeen: u.lastSeen, hidden: u.hidden,
       name: u.name, friends: [...u.friends], declined: [...u.declined], removedBy: [...u.removedBy], inbox: u.inbox, avatar: u.avatar, lastSeen: u.lastSeen,
     }])) };
     try {
@@ -98,6 +118,7 @@ function save() {
 }
 
 const user = (auth) => {
+  if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), avatar: null, lastSeen: null, hidden: false });
   if (!users.has(auth)) users.set(auth, { name: "?", friends: new Set(), declined: new Set(), removedBy: new Set(), inbox: [], avatar: null, lastSeen: null });
   return users.get(auth);
 };
@@ -180,6 +201,36 @@ function friendsChanged(auth, before) {
   pushRelations(auth);
 }
 
+// The public list: the players who did not leave it, online first and then by last seen.
+function directoryOf(auth, query) {
+  const q = str(query, 25)?.trim().toLowerCase() || "";
+  const found = [];
+  for (const [other, u] of users) {
+    if (other === auth || u.hidden || !u.lastSeen) continue;
+    if (q && !u.name.toLowerCase().includes(q)) continue;
+    found.push([other, u]);
+  }
+  found.sort(([a, ua], [b, ub]) => online.has(b) - online.has(a) || (ub.lastSeen ?? 0) - (ua.lastSeen ?? 0));
+  const players = found.slice(0, DIRECTORY_MAX).map(([other, u]) => {
+    const client = online.get(other);
+    return {
+      auth: other, name: u.name, avatar: u.avatar?.hash ?? null, online: !!client, lastSeen: u.lastSeen,
+      room: client?.publicRoom ? client.status?.room ?? null : null,
+    };
+  });
+  return { t: "directory", q, total: found.length, players };
+}
+
+// The player connected now whose shared room is `roomId` with player id `id`, or null.
+function whoIs(roomId, id) {
+  if (typeof roomId !== "string" || !roomId || !Number.isInteger(id)) return null;
+  for (const [auth, client] of online) {
+    const room = client.status?.room;
+    if (room?.id === roomId && room.me === id) return auth;
+  }
+  return null;
+}
+
 // ── Validation ───────────────────────────────────────────────────────────────
 const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : null);
 const cleanName = (name) => str(name, 25)?.trim() || "?";
@@ -197,6 +248,7 @@ function cleanStatus(status) {
         players: num(r.players),
         maxPlayers: num(r.maxPlayers),
         host: !!r.host,
+        me: Number.isInteger(r.me) && r.me >= 0 && r.me < 1e6 ? r.me : null, // the player's id in the room
       }
     : null;
   // visible: other players of the plugin in the same room can find this one, to add it.
@@ -346,6 +398,7 @@ wss.on("connection", (ws) => {
   // Messages arriving faster than this are dropped.
   let tokens = 20;
   let avatarTokens = 3;
+  let directoryAt = 0;
   const refill = setInterval(() => {
     tokens = Math.min(20, tokens + 5);
     avatarTokens = Math.min(3, avatarTokens + 0.1);
@@ -391,7 +444,8 @@ wss.on("connection", (ws) => {
       u.removedBy = new Set(gone);
       u.friends = listed;
       u.lastSeen = Date.now();
-      client = { ws, auth, status: cleanStatus(msg.status) };
+      if (typeof msg.listed === "boolean") u.hidden = !msg.listed;
+      client = { ws, auth, status: cleanStatus(msg.status), publicRoom: msg.publicRoom === true };
       online.set(auth, client);
       save();
       send(ws, { t: "welcome", auth, avatar: u.avatar?.hash ?? null });
@@ -462,6 +516,23 @@ wss.on("connection", (ws) => {
         send(to.ws, { t: "invite", from: client.auth, name: u.name, room });
         break;
       }
+      case "listing":
+        if (typeof msg.listed === "boolean" && u.hidden !== !msg.listed) {
+          u.hidden = !msg.listed;
+          save();
+        }
+        if (typeof msg.room === "boolean") client.publicRoom = msg.room;
+        break;
+      case "directory": {
+        const now = Date.now();
+        if (now - directoryAt < DIRECTORY_EVERY) break;
+        directoryAt = now;
+        send(ws, directoryOf(client.auth, msg.q));
+        break;
+      }
+      case "whois": {
+        const found = whoIs(msg.room, msg.id);
+        send(ws, { t: "whois", room: str(msg.room, 40), id: Number.isInteger(msg.id) ? msg.id : null, auth: found, name: found ? nameOf(found) : null });
       case "dm": {
         const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : null;
         const to = typeof msg.to === "string" ? msg.to : "";

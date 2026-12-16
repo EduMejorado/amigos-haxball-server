@@ -416,3 +416,65 @@ test("friendships, requests and avatars survive a server restart", { skip: !!EXT
     await second.stop();
   }
 });
+
+test("public list: everyone who used the plugin, unless they leave it", async (t) => {
+  const server = await startServer();
+  t.after(() => server.stop());
+  const room = { name: "Futsal x4", id: "room42", players: 5, maxPlayers: 8, password: false };
+  const nina = await player(server, "Nina", { status: { screen: "game", room } });
+  const omar = await player(server, "Omar");
+  const pia = await player(server, "Pia");
+  await pia.close(); // offline: still listed, after the ones online
+
+  omar.send({ t: "directory" });
+  let list = await omar.next((m) => m.t === "directory");
+  const mine = (l) => l.players.filter((p) => [nina.auth, pia.auth, omar.auth].includes(p.auth));
+  assert.deepEqual(mine(list).map((p) => [p.name, p.online]), [["Nina", true], ["Pia", false]], "online first, without yourself");
+  assert.equal(mine(list)[0].room, null, "the room is not public unless the player says so");
+  assert.equal(typeof mine(list)[1].lastSeen, "number");
+
+  // Nina shows her room; Pia comes back and leaves the list.
+  nina.send({ t: "listing", room: true });
+  const pia2 = await player(server, "Pia", { key: pia.key });
+  pia2.send({ t: "listing", listed: false });
+  await sleep(2100); // one request every 2 s
+  omar.send({ t: "directory" });
+  list = await omar.next((m) => m.t === "directory");
+  assert.deepEqual(mine(list).map((p) => p.name), ["Nina"]);
+  assert.equal(mine(list)[0].room?.id, "room42");
+
+  // A second request right away is ignored; a search later only finds the matching names.
+  omar.send({ t: "directory", q: "nin" });
+  await sleep(300);
+  assert.equal(omar.inbox.some((m) => m.t === "directory"), false);
+  await sleep(1800);
+  omar.send({ t: "directory", q: "NIN" });
+  list = await omar.next((m) => m.t === "directory");
+  assert.deepEqual(list.players.map((p) => p.name), ["Nina"]);
+
+  // Leaving the list is kept between connections; hello can bring the player back.
+  await pia2.close();
+  const pia3 = await player(server, "Pia", { key: pia.key });
+  await sleep(2100);
+  omar.send({ t: "directory", q: "pia" });
+  assert.deepEqual((await omar.next((m) => m.t === "directory")).players, []);
+  await pia3.close();
+  await Promise.all([nina.close(), omar.close()]);
+});
+
+test("whois: the auth of a player of your room, if they use the plugin and share the room", async (t) => {
+  const server = await startServer();
+  t.after(() => server.stop());
+  const room = (me) => ({ screen: "game", room: { name: "Sala", id: "rm7", players: 3, maxPlayers: 6, me } });
+  const quin = await player(server, "Quin", { status: room(1) });
+  const rita = await player(server, "Rita", { status: room(2) });
+  const sol = await player(server, "Sol", { status: { screen: "game", room: null } }); // does not share the room
+
+  quin.send({ t: "whois", room: "rm7", id: 2 });
+  assert.deepEqual(await quin.next((m) => m.t === "whois"), { t: "whois", room: "rm7", id: 2, auth: rita.auth, name: "Rita" });
+  quin.send({ t: "whois", room: "rm7", id: 3 });
+  assert.equal((await quin.next((m) => m.t === "whois")).auth, null);
+  quin.send({ t: "whois", room: "other", id: 2 });
+  assert.equal((await quin.next((m) => m.t === "whois")).auth, null);
+  await Promise.all([quin.close(), rita.close(), sol.close()]);
+});
